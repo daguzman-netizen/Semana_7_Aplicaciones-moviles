@@ -1,58 +1,74 @@
-import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Image, Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { Colores } from '@/constants/colores';
-import { CATEGORIAS, type Reporte } from '@/db/reportes';
+import { formatoCoordenadas } from '../app/nativo/ubicacion';
+import { CATEGORIAS, type Reporte } from '../db/reportes';
 
 type Props = {
   reporte: Reporte;
   onAlternarResuelto: (reporte: Reporte) => void;
-  onEliminar: (id: number) => void;
-  onVerDetalle: (id: number) => void;
+  onEliminar: (reporte: Reporte) => void;
+  onPublicar: (reporte: Reporte) => void;
+  publicando: boolean;
 };
 
 export function ReporteItem({
   reporte,
   onAlternarResuelto,
   onEliminar,
-  onVerDetalle,
+  onPublicar,
+  publicando,
 }: Props) {
-  const infoCategoria = CATEGORIAS.find((c) => c.valor === reporte.categoria);
-
-  function confirmarEliminacion() {
-    Alert.alert(
-      'Eliminar reporte',
-      `¿Seguro que deseas eliminar "${reporte.titulo}"?`,
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        { text: 'Eliminar', style: 'destructive', onPress: () => onEliminar(reporte.id) },
-      ]
-    );
-  }
+  const cat = CATEGORIAS.find((c) => c.valor === reporte.categoria);
+  const tieneUbicacion = reporte.latitud != null && reporte.longitud != null;
 
   return (
     <View style={[styles.tarjeta, reporte.resuelto && styles.tarjetaResuelta]}>
-      <Pressable style={styles.contenido} onPress={() => onVerDetalle(reporte.id)}>
-        <Text style={styles.icono}>{infoCategoria?.icono ?? '📌'}</Text>
-        <View style={styles.textos}>
-          <Text style={[styles.titulo, reporte.resuelto && styles.tituloTachado]}>
-            {reporte.titulo}
-          </Text>
-          <Text style={styles.meta}>
-            {infoCategoria?.etiqueta ?? reporte.categoria} · {reporte.barrio}
-          </Text>
-        </View>
-      </Pressable>
+      <View style={styles.encabezado}>
+        <Text style={styles.categoria}>
+          {cat?.icono ?? '📌'} {cat?.etiqueta ?? reporte.categoria}
+        </Text>
+        <Text style={styles.estado}>{reporte.resuelto ? 'Resuelto' : 'Pendiente'}</Text>
+      </View>
+
+      <Text style={[styles.titulo, reporte.resuelto && styles.tachado]}>{reporte.titulo}</Text>
+      <Text style={styles.barrio}>📍 {reporte.barrio}</Text>
+
+      {tieneUbicacion && (
+        <Text style={styles.coordenadas}>
+          GPS: {formatoCoordenadas(reporte.latitud!, reporte.longitud!)}
+        </Text>
+      )}
+      {reporte.remoto_id != null && (
+        <Text style={styles.nube}>☁️ Publicado en la comunidad</Text>
+      )}
+
+      {reporte.foto_uri && (
+        <Image source={{ uri: reporte.foto_uri }} style={styles.miniatura} />
+      )}
 
       <View style={styles.acciones}>
-        <Pressable
-          style={[styles.boton, reporte.resuelto ? styles.botonHecho : styles.botonPendiente]}
-          onPress={() => onAlternarResuelto(reporte)}
-        >
-          <Text style={styles.textoBoton}>✓</Text>
+        {tieneUbicacion && reporte.remoto_id == null && (
+          <Pressable
+            style={styles.botonNube}
+            onPress={() => onPublicar(reporte)}
+            disabled={publicando}
+          >
+            {publicando ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <Text style={styles.textoBoton}>☁️ Publicar</Text>
+            )}
+          </Pressable>
+        )}
+
+        <Pressable style={styles.botonEstado} onPress={() => onAlternarResuelto(reporte)}>
+          <Text style={styles.textoEstado}>
+            {reporte.resuelto ? 'Marcar pendiente' : 'Marcar resuelto'}
+          </Text>
         </Pressable>
 
-        <Pressable style={[styles.boton, styles.botonEliminar]} onPress={confirmarEliminacion}>
-          <Text style={styles.textoBoton}>✕</Text>
+        <Pressable style={styles.botonEliminar} onPress={() => onEliminar(reporte)}>
+          <Text style={styles.textoEliminar}>Eliminar</Text>
         </Pressable>
       </View>
     </View>
@@ -61,68 +77,46 @@ export function ReporteItem({
 
 const styles = StyleSheet.create({
   tarjeta: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: Colores.tarjeta,
-    borderColor: Colores.borde,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    padding: 14,
+    marginBottom: 12,
     borderWidth: 1,
-    borderRadius: 12,
-    padding: 12,
-    marginBottom: 10,
+    borderColor: '#D5E2D7',
+    gap: 6,
   },
-  tarjetaResuelta: {
-    opacity: 0.7,
+  tarjetaResuelta: { opacity: 0.72, backgroundColor: '#F4F8F5' },
+  encabezado: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  categoria: { fontSize: 13, fontWeight: '700', color: '#236B45' },
+  estado: { fontSize: 12, fontWeight: '700', color: '#4B5E50' },
+  titulo: { fontSize: 16, fontWeight: '700', color: '#1E2F23' },
+  tachado: { textDecorationLine: 'line-through', color: '#647568' },
+  barrio: { fontSize: 13, color: '#4B5E50' },
+  coordenadas: { fontSize: 12, color: '#287A4D', fontWeight: '600' },
+  nube: { fontSize: 12, color: '#1D4ED8', fontWeight: '700' },
+  miniatura: { width: '100%', height: 165, borderRadius: 10, marginTop: 4 },
+  acciones: { flexDirection: 'row', gap: 8, marginTop: 6, flexWrap: 'wrap' },
+  botonNube: {
+    backgroundColor: '#1D4ED8',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
   },
-  contenido: {
+  botonEstado: {
     flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  icono: {
-    fontSize: 24,
-  },
-  textos: {
-    flex: 1,
-  },
-  titulo: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: Colores.texto,
-  },
-  tituloTachado: {
-    textDecorationLine: 'line-through',
-    color: Colores.textoSuave,
-  },
-  meta: {
-    fontSize: 12,
-    color: Colores.textoSuave,
-    marginTop: 2,
-  },
-  acciones: {
-    flexDirection: 'row',
-    gap: 8,
-    marginLeft: 8,
-  },
-  boton: {
-    width: 34,
-    height: 34,
+    backgroundColor: '#E8F5EC',
+    paddingHorizontal: 10,
+    paddingVertical: 8,
     borderRadius: 8,
     alignItems: 'center',
-    justifyContent: 'center',
-  },
-  botonPendiente: {
-    backgroundColor: Colores.primario,
-  },
-  botonHecho: {
-    backgroundColor: Colores.exito,
   },
   botonEliminar: {
-    backgroundColor: Colores.error,
+    backgroundColor: '#FEE2E2',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
   },
-  textoBoton: {
-    color: '#FFFFFF',
-    fontWeight: '700',
-    fontSize: 15,
-  },
+  textoBoton: { color: '#FFFFFF', fontWeight: '700', fontSize: 13 },
+  textoEstado: { color: '#236B45', fontWeight: '700', fontSize: 13 },
+  textoEliminar: { color: '#B91C1C', fontWeight: '700', fontSize: 13 },
 });

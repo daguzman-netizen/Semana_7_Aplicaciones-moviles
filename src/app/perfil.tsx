@@ -1,32 +1,69 @@
-import { useEffect, useState } from 'react';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { useSQLiteContext } from 'expo-sqlite';
+import { useCallback, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { Colores } from '@/constants/colores';
+import { cerrarSesion, verificarSesion } from '@/db/autenticacion';
 import {
-    borrarPerfil,
-    guardarPerfil,
-    obtenerPerfil,
-    PERFIL_VACIO,
-    validarPerfil,
-    type Perfil,
+  borrarPerfil,
+  guardarPerfil,
+  obtenerPerfil,
+  PERFIL_VACIO,
+  validarPerfil,
+  type Perfil,
 } from '@/storage/perfil';
 
 export default function PerfilScreen() {
+  const db = useSQLiteContext();
+  const router = useRouter();
+
+  const [autorizado, setAutorizado] = useState(false);
   const [perfil, setPerfil] = useState<Perfil>(PERFIL_VACIO);
   const [guardado, setGuardado] = useState(false);
   const [mensajeError, setMensajeError] = useState<string | null>(null);
   const [mensajeExito, setMensajeExito] = useState<string | null>(null);
+  const [cerrandoSesion, setCerrandoSesion] = useState(false);
 
-  useEffect(() => {
-    async function cargar() {
-      const datos = await obtenerPerfil();
-      setPerfil(datos);
-      if (datos.nombre.trim().length >= 3) {
-        setGuardado(true);
+  useFocusEffect(
+    useCallback(() => {
+      let activo = true;
+
+      async function sincronizarPerfilSeguro() {
+        try {
+          const sesionValida = await verificarSesion(db);
+
+          if (!activo) return;
+
+          if (!sesionValida) {
+            setAutorizado(false);
+            router.replace('/login');
+            return;
+          }
+
+          setAutorizado(true);
+
+          const datos = await obtenerPerfil();
+          if (!activo) return;
+
+          setPerfil(datos);
+          setGuardado(datos.nombre.trim().length >= 3);
+        } catch (error) {
+          console.error('Error verificando sesión en perfil:', error);
+          if (activo) {
+            setAutorizado(false);
+            router.replace('/login');
+          }
+        }
       }
-    }
-    cargar();
-  }, []);
+
+      sincronizarPerfilSeguro();
+
+      return () => {
+        activo = false;
+      };
+    }, [db, router])
+  );
 
   async function manejarGuardar() {
     setMensajeError(null);
@@ -56,6 +93,30 @@ export default function PerfilScreen() {
     setGuardado(false);
     setMensajeError(null);
     setMensajeExito(null);
+  }
+
+  async function manejarCerrarSesion() {
+    if (cerrandoSesion) return;
+
+    try {
+      setCerrandoSesion(true);
+      await cerrarSesion(db);
+      setAutorizado(false);
+      router.replace('/login');
+    } catch (error) {
+      console.error('Error al cerrar sesión:', error);
+      setMensajeError('No se pudo cerrar la sesión. Inténtalo nuevamente.');
+    } finally {
+      setCerrandoSesion(false);
+    }
+  }
+
+  if (!autorizado) {
+    return (
+      <View style={styles.centrado}>
+        <Text style={styles.textoSuave}>Verificando sesión...</Text>
+      </View>
+    );
   }
 
   return (
@@ -105,6 +166,16 @@ export default function PerfilScreen() {
       <Pressable style={styles.botonSecundario} onPress={manejarBorrar}>
         <Text style={styles.textoBotonSecundario}>Borrar perfil</Text>
       </Pressable>
+
+      <Pressable
+        style={[styles.botonCerrarSesion, cerrandoSesion && styles.botonDesactivado]}
+        onPress={manejarCerrarSesion}
+        disabled={cerrandoSesion}
+      >
+        <Text style={styles.textoBotonCerrarSesion}>
+          {cerrandoSesion ? 'Cerrando sesión...' : 'Cerrar sesión'}
+        </Text>
+      </Pressable>
     </ScrollView>
   );
 }
@@ -116,6 +187,16 @@ const styles = StyleSheet.create({
   },
   contenido: {
     padding: 16,
+  },
+  centrado: {
+    flex: 1,
+    backgroundColor: Colores.fondo,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  textoSuave: {
+    color: Colores.textoSuave,
+    fontSize: 14,
   },
   bannerSaludo: {
     backgroundColor: Colores.tarjeta,
@@ -180,6 +261,22 @@ const styles = StyleSheet.create({
   textoBotonSecundario: {
     color: Colores.error,
     fontWeight: '600',
+    fontSize: 15,
+  },
+  botonCerrarSesion: {
+    backgroundColor: Colores.texto,
+    borderRadius: 10,
+    paddingVertical: 12,
+    alignItems: 'center',
+    marginTop: 18,
+    marginBottom: 16,
+  },
+  botonDesactivado: {
+    opacity: 0.6,
+  },
+  textoBotonCerrarSesion: {
+    color: '#FFFFFF',
+    fontWeight: '700',
     fontSize: 15,
   },
 });

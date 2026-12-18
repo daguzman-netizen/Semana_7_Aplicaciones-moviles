@@ -1,9 +1,10 @@
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
-import { useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { Colores } from '@/constants/colores';
+import { verificarSesion } from '@/db/autenticacion';
 import { CATEGORIAS, obtenerReportePorId, type Reporte } from '@/db/reportes';
 
 export default function DetalleReporteScreen() {
@@ -11,19 +12,51 @@ export default function DetalleReporteScreen() {
   const db = useSQLiteContext();
   const router = useRouter();
   const [reporte, setReporte] = useState<Reporte | null>(null);
+  const [autorizado, setAutorizado] = useState(false);
 
-  useEffect(() => {
-    async function cargarDetalle() {
-      const idNumerico = Number(id);
-      if (!Number.isNaN(idNumerico)) {
-        const encontrado = await obtenerReportePorId(db, idNumerico);
-        setReporte(encontrado);
+  useFocusEffect(
+    useCallback(() => {
+      let activo = true;
+
+      async function cargarDetalleSeguro() {
+        try {
+          const sesionValida = await verificarSesion(db);
+
+          if (!activo) return;
+
+          if (!sesionValida) {
+            setAutorizado(false);
+            router.replace('/login');
+            return;
+          }
+
+          setAutorizado(true);
+
+          const idNumerico = Number(id);
+          if (!Number.isNaN(idNumerico)) {
+            const encontrado = await obtenerReportePorId(db, idNumerico);
+            if (activo) {
+              setReporte(encontrado);
+            }
+          }
+        } catch (error) {
+          console.error('Error verificando sesión en detalle:', error);
+          if (activo) {
+            setAutorizado(false);
+            router.replace('/login');
+          }
+        }
       }
-    }
-    cargarDetalle();
-  }, [db, id]);
 
-  if (!reporte) {
+      cargarDetalleSeguro();
+
+      return () => {
+        activo = false;
+      };
+    }, [db, id, router])
+  );
+
+  if (!autorizado || !reporte) {
     return (
       <View style={styles.centrado}>
         <Text style={styles.textoSuave}>Cargando detalle del reporte...</Text>

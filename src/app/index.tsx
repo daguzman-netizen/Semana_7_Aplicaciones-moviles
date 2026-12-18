@@ -1,18 +1,21 @@
-import { useFocusEffect, useRouter } from 'expo-router';
-import { useSQLiteContext } from 'expo-sqlite';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
+  Alert,
   FlatList,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
 
-import { ReporteItem } from '@/components/ReporteItem';
-import { Colores } from '@/constants/colores';
+import { useRouter } from 'expo-router';
+import { useSQLiteContext } from 'expo-sqlite';
+
+import { FotoYUbicacion } from '../components/FotoYUbicacion';
+import { ReporteItem } from '../components/ReporteItem';
+import { cerrarSesion, verificarSesion } from '../db/autenticacion';
 import {
   cambiarEstado,
   CATEGORIAS,
@@ -20,302 +23,326 @@ import {
   crearReporte,
   eliminarReporte,
   listarReportes,
-  listarReportesPorCategoria,
+  marcarPublicado,
   validarReporte,
-  type Categoria,
+  type CategoriaNube,
   type Reporte,
-} from '@/db/reportes';
-import { obtenerPerfil } from '@/storage/perfil';
+} from '../db/reportes';
+import { mensajeDeError, publicarReporte } from '../servicios/reportesNube';
+import { borrarFoto, guardarFotoPermanente } from './nativo/camara';
+import { notificarReporteGuardado } from './nativo/notificaciones';
+import type { Ubicacion } from './nativo/ubicacion';
 
-export default function ReportesScreen() {
+export default function IndexScreen() {
   const db = useSQLiteContext();
   const router = useRouter();
 
-  const [titulo, setTitulo] = useState('');
-  const [categoria, setCategoria] = useState<Categoria | null>(null);
-  const [barrio, setBarrio] = useState('');
-  const [mensajeError, setMensajeError] = useState<string | null>(null);
+  const [autorizado, setAutorizado] = useState(false);
+  const [cargando, setCargando] = useState(true);
+  const [guardando, setGuardando] = useState(false);
+  const [publicandoId, setPublicandoId] = useState<number | null>(null);
 
   const [reportes, setReportes] = useState<Reporte[]>([]);
-  const [totalGeneral, setTotalGeneral] = useState(0);
-  const [pendientes, setPendientes] = useState(0);
-  const [filtroCategoria, setFiltroCategoria] = useState<Categoria | 'todas'>('todas');
+  const [titulo, setTitulo] = useState('');
+  const [categoria, setCategoria] = useState<CategoriaNube>('basura');
+  const [barrio, setBarrio] = useState('');
+  const [fotoUri, setFotoUri] = useState<string | null>(null);
+  const [ubicacion, setUbicacion] = useState<Ubicacion | null>(null);
+  const [aviso, setAviso] = useState<{ texto: string; ok: boolean } | null>(null);
 
-  const cargar = useCallback(
-    async (catSeleccionada: Categoria | 'todas' = filtroCategoria) => {
-      const [listaFiltrada, todos, numPendientes] = await Promise.all([
-        listarReportesPorCategoria(db, catSeleccionada),
-        listarReportes(db),
-        contarPendientes(db),
-      ]);
-      setReportes(listaFiltrada);
-      setTotalGeneral(todos.length);
-      setPendientes(numPendientes);
-    },
-    [db, filtroCategoria]
-  );
+  const cargarDatos = useCallback(async () => {
+    setCargando(true);
+    try {
+      setReportes(await listarReportes(db));
+    } finally {
+      setCargando(false);
+    }
+  }, [db]);
 
-  useFocusEffect(
-    useCallback(() => {
-      async function sincronizarPantalla() {
-        const perfil = await obtenerPerfil();
-        if (perfil.barrio.trim().length > 0) {
-          setBarrio(perfil.barrio);
-        }
-        await cargar(filtroCategoria);
+  useEffect(() => {
+    let activo = true;
+    (async () => {
+      const valida = await verificarSesion(db);
+      if (!activo) return;
+      if (!valida) {
+        router.replace('/login');
+        return;
       }
-      sincronizarPantalla();
-    }, [cargar, filtroCategoria])
-  );
+      setAutorizado(true);
+      await cargarDatos();
+    })();
+    return () => {
+      activo = false;
+    };
+  }, [db, router, cargarDatos]);
 
-  async function guardar() {
-    setMensajeError(null);
+  async function manejarGuardar() {
+    if (guardando) return;
+    setAviso(null);
+
     const datos = {
       titulo,
-      categoria: (categoria ?? '') as Categoria,
-      barrio,
+      categoria,
+      barrio: barrio.trim() || ubicacion?.barrio || '',
+      latitud: ubicacion?.latitud ?? null,
+      longitud: ubicacion?.longitud ?? null,
     };
 
     const error = validarReporte(datos);
     if (error) {
-      setMensajeError(error);
+      setAviso({ texto: error, ok: false });
       return;
     }
 
-    await crearReporte(db, datos); // 1. guardar en el disco
-    setTitulo('');
-    setCategoria(null);
-    await cargar(filtroCategoria); // 2. refrescar el estado
+    try {
+      setGuardando(true);
+      const fotoGuardada = fotoUri ? guardarFotoPermanente(fotoUri) : null;
+      await crearReporte(db, null, { ...datos, fotoUri: fotoGuardada });
+
+      const tituloGuardado = titulo.trim();
+      setTitulo('');
+      setBarrio('');
+      setFotoUri(null);
+      setUbicacion(null);
+      setAviso({ texto: 'Reporte guardado localmente.', ok: true });
+
+      await cargarDatos();
+      await notificarReporteGuardado(tituloGuardado, await contarPendientes(db));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'No se pudo guardar el reporte.';
+      setAviso({ texto: msg, ok: false });
+      Alert.alert('Error', msg);
+    } finally {
+      setGuardando(false);
+    }
   }
 
-  async function manejarAlternarResuelto(reporte: Reporte) {
-    await cambiarEstado(db, reporte.id, !reporte.resuelto);
-    await cargar(filtroCategoria);
+  async function manejarPublicar(r: Reporte) {
+    setPublicandoId(r.id);
+    setAviso(null);
+    try {
+      const remotoId = await publicarReporte(r);
+      await marcarPublicado(db, r.usuario_id, r.id, remotoId);
+      setAviso({ texto: `☁️ "${r.titulo}" ya está en el mapa de la comunidad.`, ok: true });
+      await cargarDatos();
+    } catch (e) {
+      setAviso({ texto: mensajeDeError(e), ok: false });
+    } finally {
+      setPublicandoId(null);
+    }
   }
 
-  async function manejarEliminar(id: number) {
-    await eliminarReporte(db, id);
-    await cargar(filtroCategoria);
+  async function manejarAlternarResuelto(r: Reporte) {
+    await cambiarEstado(db, r.usuario_id, r.id, !r.resuelto);
+    await cargarDatos();
   }
 
-  async function cambiarFiltro(nuevaCategoria: Categoria | 'todas') {
-    setFiltroCategoria(nuevaCategoria);
-    await cargar(nuevaCategoria);
+  async function manejarEliminar(r: Reporte) {
+    borrarFoto(r.foto_uri);
+    await eliminarReporte(db, r.usuario_id, r.id);
+    await cargarDatos();
   }
 
-  return (
-    <View style={styles.contenedor}>
-      <FlatList
-        data={reportes}
-        keyExtractor={(item) => item.id.toString()}
-        contentContainerStyle={styles.lista}
-        ListHeaderComponent={
-          <View>
-            <View style={styles.tarjetaFormulario}>
-              <Text style={styles.subtitulo}>Nuevo reporte ambiental</Text>
+  async function manejarCerrarSesion() {
+    await cerrarSesion(db);
+    router.replace('/login');
+  }
 
-              <TextInput
-                style={styles.input}
-                placeholder="Título del problema (mín. 5 caracteres)"
-                placeholderTextColor={Colores.textoSuave}
-                value={titulo}
-                onChangeText={setTitulo}
-              />
+  if (!autorizado) {
+    return (
+      <View style={styles.centrado}>
+        <ActivityIndicator size="large" color="#236B45" />
+      </View>
+    );
+  }
 
-              <TextInput
-                style={styles.input}
-                placeholder="Barrio (ej. San Sebastián)"
-                placeholderTextColor={Colores.textoSuave}
-                value={barrio}
-                onChangeText={setBarrio}
-              />
+  const encabezado = (
+    <View style={styles.cabecera}>
+      <View style={styles.barraSuperior}>
+        <View>
+          <Text style={styles.tituloApp}>EcoReporte Cuenca</Text>
+          <Text style={styles.subtituloApp}>Comunidad y nube · v0.4</Text>
+        </View>
+        <View style={styles.accionesSuperior}>
+          <Pressable style={styles.botonMapa} onPress={() => router.push('/mapa' as never)}>
+            <Text style={styles.textoMapa}>🗺️ Mapa</Text>
+          </Pressable>
+          <Pressable style={styles.botonSalir} onPress={manejarCerrarSesion}>
+            <Text style={styles.textoSalir}>Salir</Text>
+          </Pressable>
+        </View>
+      </View>
 
-              <View style={styles.chipsFila}>
-                {CATEGORIAS.map((cat) => {
-                  const activa = categoria === cat.valor;
-                  return (
-                    <Pressable
-                      key={cat.valor}
-                      style={[styles.chip, activa && styles.chipActivo]}
-                      onPress={() => setCategoria(cat.valor)}
-                    >
-                      <Text style={[styles.textoChip, activa && styles.textoChipActivo]}>
-                        {cat.icono} {cat.etiqueta}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
+      <View style={styles.formulario}>
+        <Text style={styles.tituloFormulario}>Nuevo reporte</Text>
+        <TextInput
+          style={styles.input}
+          placeholder="Título (mín. 5 caracteres)"
+          placeholderTextColor="#7A8B7E"
+          value={titulo}
+          onChangeText={setTitulo}
+          editable={!guardando}
+        />
 
-              {mensajeError && <Text style={styles.error}>{mensajeError}</Text>}
-
-              <Pressable style={styles.botonGuardar} onPress={guardar}>
-                <Text style={styles.textoBotonGuardar}>Guardar reporte</Text>
-              </Pressable>
-            </View>
-
-            <View style={styles.resumenFila}>
-              <Text style={styles.resumenTexto}>
-                {totalGeneral} {totalGeneral === 1 ? 'reporte' : 'reportes'} · {pendientes}{' '}
-                {pendientes === 1 ? 'pendiente' : 'pendientes'}
-              </Text>
-            </View>
-
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.filtrosScroll}
-            >
+        <View style={styles.categoriasFila}>
+          {CATEGORIAS.map((item) => {
+            const activa = item.valor === categoria;
+            return (
               <Pressable
-                style={[styles.chipFiltro, filtroCategoria === 'todas' && styles.chipFiltroActivo]}
-                onPress={() => cambiarFiltro('todas')}
+                key={item.valor}
+                style={[styles.chip, activa && styles.chipActiva]}
+                onPress={() => setCategoria(item.valor)}
+                disabled={guardando}
               >
-                <Text
-                  style={[
-                    styles.textoChip,
-                    filtroCategoria === 'todas' && styles.textoChipActivo,
-                  ]}
-                >
-                  Todas
+                <Text style={[styles.textoChip, activa && styles.textoChipActiva]}>
+                  {item.icono} {item.etiqueta}
                 </Text>
               </Pressable>
+            );
+          })}
+        </View>
 
-              {CATEGORIAS.map((cat) => {
-                const activo = filtroCategoria === cat.valor;
-                return (
-                  <Pressable
-                    key={`filtro-${cat.valor}`}
-                    style={[styles.chipFiltro, activo && styles.chipFiltroActivo]}
-                    onPress={() => cambiarFiltro(cat.valor)}
-                  >
-                    <Text style={[styles.textoChip, activo && styles.textoChipActivo]}>
-                      {cat.icono} {cat.etiqueta}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          </View>
-        }
-        ListEmptyComponent={
-          <Text style={styles.vacio}>No hay reportes registrados para mostrar.</Text>
-        }
-        renderItem={({ item }) => (
-          <ReporteItem
-            reporte={item}
-            onAlternarResuelto={manejarAlternarResuelto}
-            onEliminar={manejarEliminar}
-            onVerDetalle={(id) => router.push(`/reporte/${id}`)}
-          />
+        <TextInput
+          style={styles.input}
+          placeholder="Barrio o sector"
+          placeholderTextColor="#7A8B7E"
+          value={barrio}
+          onChangeText={setBarrio}
+          editable={!guardando}
+        />
+
+        <FotoYUbicacion
+          fotoUri={fotoUri}
+          onFoto={setFotoUri}
+          ubicacion={ubicacion}
+          onUbicacion={(u) => {
+            setUbicacion(u);
+            if (u?.barrio && !barrio.trim()) setBarrio(u.barrio);
+          }}
+          onError={(msg) => setAviso({ texto: msg, ok: false })}
+        />
+
+        {aviso && (
+          <Text style={[styles.aviso, { color: aviso.ok ? '#236B45' : '#B91C1C' }]}>
+            {aviso.texto}
+          </Text>
         )}
-      />
+
+        <Pressable
+          style={[styles.botonGuardar, guardando && styles.desactivado]}
+          onPress={manejarGuardar}
+          disabled={guardando}
+        >
+          {guardando ? (
+            <ActivityIndicator color="#FFFFFF" />
+          ) : (
+            <Text style={styles.textoGuardar}>Guardar reporte</Text>
+          )}
+        </Pressable>
+      </View>
+
+      <Text style={styles.tituloLista}>Reportes ({reportes.length})</Text>
     </View>
+  );
+
+  return (
+    <FlatList
+      style={styles.contenedor}
+      contentContainerStyle={styles.contenidoLista}
+      data={reportes}
+      keyExtractor={(item) => String(item.id)}
+      ListHeaderComponent={encabezado}
+      renderItem={({ item }) => (
+        <ReporteItem
+          reporte={item}
+          onAlternarResuelto={manejarAlternarResuelto}
+          onEliminar={manejarEliminar}
+          onPublicar={manejarPublicar}
+          publicando={publicandoId === item.id}
+        />
+      )}
+      ListEmptyComponent={
+        cargando ? (
+          <ActivityIndicator size="small" color="#236B45" style={{ marginTop: 20 }} />
+        ) : (
+          <Text style={styles.vacio}>Aún no hay reportes registrados.</Text>
+        )
+      }
+    />
   );
 }
 
 const styles = StyleSheet.create({
-  contenedor: {
-    flex: 1,
-    backgroundColor: Colores.fondo,
-  },
-  lista: {
-    padding: 16,
-  },
-  tarjetaFormulario: {
-    backgroundColor: Colores.tarjeta,
-    borderColor: Colores.borde,
-    borderWidth: 1,
-    borderRadius: 14,
-    padding: 14,
+  contenedor: { flex: 1, backgroundColor: '#F0F7F1' },
+  contenidoLista: { padding: 16, paddingBottom: 36 },
+  centrado: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#F0F7F1' },
+  cabecera: { marginBottom: 8 },
+  barraSuperior: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
     marginBottom: 14,
   },
-  subtitulo: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: Colores.primario,
-    marginBottom: 10,
+  accionesSuperior: { flexDirection: 'row', gap: 8 },
+  tituloApp: { fontSize: 22, fontWeight: 'bold', color: '#236B45' },
+  subtituloApp: { fontSize: 13, color: '#647568' },
+  botonMapa: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#236B45',
   },
-  input: {
-    backgroundColor: Colores.fondo,
-    borderColor: Colores.borde,
+  textoMapa: { color: '#FFFFFF', fontWeight: '700', fontSize: 13 },
+  botonSalir: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
     borderWidth: 1,
+    borderColor: '#B91C1C',
+    backgroundColor: '#FFF5F5',
+  },
+  textoSalir: { color: '#B91C1C', fontWeight: '700', fontSize: 13 },
+  formulario: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: '#D5E2D7',
+    gap: 10,
+  },
+  tituloFormulario: { fontSize: 17, fontWeight: '700', color: '#244D35' },
+  input: {
+    height: 46,
+    borderWidth: 1,
+    borderColor: '#D5E2D7',
     borderRadius: 10,
     paddingHorizontal: 12,
-    paddingVertical: 9,
-    fontSize: 14,
-    color: Colores.texto,
-    marginBottom: 10,
+    backgroundColor: '#FAFCFA',
+    color: '#263B2D',
   },
-  chipsFila: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-    marginBottom: 10,
-  },
+  categoriasFila: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   chip: {
-    borderWidth: 1,
-    borderColor: Colores.borde,
-    backgroundColor: Colores.fondo,
-    borderRadius: 20,
     paddingHorizontal: 10,
     paddingVertical: 6,
-  },
-  chipActivo: {
-    backgroundColor: Colores.primario,
-    borderColor: Colores.primario,
-  },
-  textoChip: {
-    fontSize: 13,
-    color: Colores.texto,
-  },
-  textoChipActivo: {
-    color: '#FFFFFF',
-    fontWeight: '600',
-  },
-  error: {
-    color: Colores.error,
-    fontWeight: '600',
-    marginBottom: 8,
-  },
-  botonGuardar: {
-    backgroundColor: Colores.primario,
-    borderRadius: 10,
-    paddingVertical: 11,
-    alignItems: 'center',
-  },
-  textoBotonGuardar: {
-    color: '#FFFFFF',
-    fontWeight: '700',
-    fontSize: 15,
-  },
-  resumenFila: {
-    marginBottom: 8,
-  },
-  resumenTexto: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: Colores.texto,
-  },
-  filtrosScroll: {
-    gap: 8,
-    paddingBottom: 12,
-  },
-  chipFiltro: {
+    borderRadius: 999,
     borderWidth: 1,
-    borderColor: Colores.borde,
-    backgroundColor: Colores.tarjeta,
-    borderRadius: 20,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
+    borderColor: '#B8CEBC',
+    backgroundColor: '#F7FAF7',
   },
-  chipFiltroActivo: {
-    backgroundColor: Colores.primario,
-    borderColor: Colores.primario,
+  chipActiva: { backgroundColor: '#287A4D', borderColor: '#287A4D' },
+  textoChip: { fontSize: 12, fontWeight: '600', color: '#344B3A' },
+  textoChipActiva: { color: '#FFFFFF' },
+  aviso: { fontSize: 13, fontWeight: '600' },
+  botonGuardar: {
+    height: 48,
+    borderRadius: 10,
+    backgroundColor: '#287A4D',
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginTop: 4,
   },
-  vacio: {
-    textAlign: 'center',
-    color: Colores.textoSuave,
-    marginTop: 24,
-    fontSize: 14,
-  },
+  desactivado: { opacity: 0.6 },
+  textoGuardar: { color: '#FFFFFF', fontSize: 15, fontWeight: 'bold' },
+  tituloLista: { fontSize: 16, fontWeight: '700', color: '#244D35', marginTop: 18, marginBottom: 8 },
+  vacio: { textAlign: 'center', color: '#647568', marginTop: 20, fontSize: 14 },
 });
